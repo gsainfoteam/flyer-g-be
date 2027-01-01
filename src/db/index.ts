@@ -18,13 +18,18 @@ export interface DatabaseConnectionParams {
 }
 
 export function createDatabaseConnection(params: DatabaseConnectionParams) {
-  const client = new Pool(connectionOptions(params));
+  const pool = new Pool(connectionOptions(params));
   const logger = new Logger('DatabasePool');
-  client.on('error', (error) => {
+  pool.on('connect', (client) => {
+    client.on('error', (error) => {
+      logger.error('PostgreSQL client connection error', error.stack);
+    });
+  });
+  pool.on('error', (error) => {
     logger.error('Unexpected error on idle PostgreSQL client', error.stack);
   });
 
-  const db = drizzle(client, { schema });
+  const db = drizzle(pool, { schema });
   instrumentDrizzleClient(db);
   return db;
 }
@@ -37,6 +42,7 @@ function connectionOptions(params: DatabaseConnectionParams) {
     password: params.password,
     database: params.database,
     ssl: params.sslEnabled ? { rejectUnauthorized: false } : false,
+    connectionTimeoutMillis: 30_000,
   };
 }
 
@@ -61,6 +67,10 @@ export async function runMigrations(
 ): Promise<void> {
   // 전용 Client로 잠금 획득·마이그레이션·해제를 같은 세션에서 실행한다.
   const client = new Client(connectionOptions(params));
+  const logger = new Logger('DatabaseMigrations');
+  client.on('error', (error) => {
+    logger.error('PostgreSQL migration connection error', error.stack);
+  });
   let locked = false;
 
   try {
