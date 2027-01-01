@@ -18,11 +18,11 @@ export function violatesForeignKey(
 function violates(error: unknown, code: string, constraint: string): boolean {
   let current: unknown = error;
   while (current && typeof current === 'object') {
-    const { code: actual, constraint_name } = current as {
+    const { code: actual, constraint: actualConstraint } = current as {
       code?: string;
-      constraint_name?: string;
+      constraint?: string;
     };
-    if (actual === code && constraint_name === constraint) {
+    if (actual === code && actualConstraint === constraint) {
       return true;
     }
     current = (current as { cause?: unknown }).cause;

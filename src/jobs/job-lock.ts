@@ -24,7 +24,9 @@ export async function withJobLock<T>(
   fn: (tx: Transaction) => Promise<T>,
 ): Promise<T | null> {
   return db.transaction(async (tx) => {
-    const [row] = await tx.execute<{ locked: boolean }>(
+    const {
+      rows: [row],
+    } = await tx.execute<{ locked: boolean }>(
       sql`select pg_try_advisory_xact_lock(${JOB_LOCK_NAMESPACE}::int, ${job}::int) as locked`,
     );
     if (!row?.locked) {
