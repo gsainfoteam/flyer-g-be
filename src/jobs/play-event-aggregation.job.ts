@@ -120,7 +120,9 @@ export class PlayEventAggregationJob {
 
   /** 보관 기간이 지난 원본을 나눠 지운다. 그 날짜들의 집계는 이미 끝났다. */
   private async deleteExpired(tx: Transaction, before: Date): Promise<number> {
-    const [row] = await tx.execute<{ deleted: number }>(sql`
+    const {
+      rows: [row],
+    } = await tx.execute<{ deleted: number }>(sql`
       with doomed as (
         select ctid from ${playEvents}
         where ${playEvents.startedAt} < ${before.toISOString()}::timestamptz

@@ -110,7 +110,9 @@ describe('사용자 역할 관리 (e2e)', () => {
   async function waitForLockWaiters(count: number): Promise<void> {
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline) {
-      const [{ waiting }] = await db.execute<{ waiting: number }>(
+      const {
+        rows: [{ waiting }],
+      } = await db.execute<{ waiting: number }>(
         sql`select count(*)::int as waiting from pg_locks
             where locktype = 'advisory' and not granted
               and classid = ${ROLE_LOCK.namespace} and objid = ${ROLE_LOCK.key}`,

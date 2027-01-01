@@ -1,7 +1,8 @@
 import { instrumentDrizzleClient } from '@kubiks/otel-drizzle';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
+import { Logger } from '@nestjs/common';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { Client, Pool } from 'pg';
 import * as schema from './schema.js';
 
 /** DI 토큰. 서비스에서 @Inject(DB_CONNECTION)으로 DB를 주입받는다. */
@@ -17,18 +18,26 @@ export interface DatabaseConnectionParams {
 }
 
 export function createDatabaseConnection(params: DatabaseConnectionParams) {
-  const client = postgres({
+  const client = new Pool(connectionOptions(params));
+  const logger = new Logger('DatabasePool');
+  client.on('error', (error) => {
+    logger.error('Unexpected error on idle PostgreSQL client', error.stack);
+  });
+
+  const db = drizzle(client, { schema });
+  instrumentDrizzleClient(db);
+  return db;
+}
+
+function connectionOptions(params: DatabaseConnectionParams) {
+  return {
     host: params.host,
     port: params.port,
     user: params.user,
     password: params.password,
     database: params.database,
     ssl: params.sslEnabled ? { rejectUnauthorized: false } : false,
-  });
-
-  const db = drizzle(client, { schema });
-  instrumentDrizzleClient(db);
-  return db;
+  };
 }
 
 export type Database = ReturnType<typeof createDatabaseConnection>;
@@ -50,27 +59,27 @@ export async function runMigrations(
   params: DatabaseConnectionParams,
   migrationsFolder = './drizzle',
 ): Promise<void> {
-  // max: 1 — lock과 unlock이 같은 커넥션에서 일어나야 하므로 하나만 쓴다.
-  const client = postgres({
-    host: params.host,
-    port: params.port,
-    user: params.user,
-    password: params.password,
-    database: params.database,
-    ssl: params.sslEnabled ? { rejectUnauthorized: false } : false,
-    max: 1,
-  });
+  // 전용 Client로 잠금 획득·마이그레이션·해제를 같은 세션에서 실행한다.
+  const client = new Client(connectionOptions(params));
+  let locked = false;
 
   try {
-    await client.unsafe(`SET lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
-    await client.unsafe(`SELECT pg_advisory_lock(${LOCK_A}, ${LOCK_B})`);
-    await client.unsafe('SET lock_timeout = DEFAULT');
+    await client.connect();
+    await client.query(`SET lock_timeout = '${LOCK_TIMEOUT_MS}ms'`);
+    await client.query('SELECT pg_advisory_lock($1, $2)', [LOCK_A, LOCK_B]);
+    locked = true;
+    await client.query('SET lock_timeout = DEFAULT');
 
     await migrate(drizzle(client), { migrationsFolder });
   } finally {
-    await client
-      .unsafe(`SELECT pg_advisory_unlock(${LOCK_A}, ${LOCK_B})`)
-      .catch(() => undefined);
-    await client.end();
+    try {
+      if (locked) {
+        await client
+          .query('SELECT pg_advisory_unlock($1, $2)', [LOCK_A, LOCK_B])
+          .catch(() => undefined);
+      }
+    } finally {
+      await client.end();
+    }
   }
 }
