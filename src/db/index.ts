@@ -30,6 +30,18 @@ export function createDatabaseConnection(params: DatabaseConnectionParams) {
   });
 
   const db = drizzle(pool, { schema });
+  // Drizzle 0.45.x의 pg 어댑터는 BEGIN 실패 시 빌린 연결을 반환하지 않는다.
+  // 트랜잭션 전체를 직접 빌린 연결에서 실행하고, 성공·실패 모두 반환한다.
+  db.transaction = async (transaction, config) => {
+    const client = await pool.connect();
+    try {
+      const connection = drizzle(client, { schema });
+      instrumentDrizzleClient(connection);
+      return await connection.transaction(transaction, config);
+    } finally {
+      client.release();
+    }
+  };
   instrumentDrizzleClient(db);
   return db;
 }

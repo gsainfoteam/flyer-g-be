@@ -14,6 +14,9 @@ import { setupSwagger } from './config/swagger.js';
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
+  // 컨테이너가 종료 신호(SIGTERM)를 받으면 진행 중인 요청을 정리하고 내려간다.
+  app.enableShutdownHooks();
+
   setupCors(app);
   setupSwagger(app);
   app.useGlobalInterceptors(new MetricsInterceptor());
@@ -22,7 +25,6 @@ async function bootstrap() {
   const port = config.get('PORT', { infer: true });
 
   let isShuttingDown = false;
-  // app.close()가 Nest 종료 훅도 실행하므로 신호 처리는 여기서만 등록한다.
   const shutdown = (signal: NodeJS.Signals) => {
     if (isShuttingDown) {
       return;

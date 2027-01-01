@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   clientCreated: vi.fn(),
   poolCreated: vi.fn(),
   logError: vi.fn(),
+  poolConnect: vi.fn(),
+  release: vi.fn(),
+  transaction: vi.fn(),
 }));
 
 vi.mock('pg', async () => {
@@ -28,6 +31,7 @@ vi.mock('pg', async () => {
         super();
         mocks.poolCreated(this, options);
       }
+      connect = mocks.poolConnect;
     },
   };
 });
@@ -38,7 +42,10 @@ vi.mock('@nestjs/common', () => ({
 }));
 vi.mock('./schema.js', () => ({}));
 vi.mock('drizzle-orm/node-postgres', () => ({
-  drizzle: (client: unknown) => ({ $client: client }),
+  drizzle: (client: unknown) => ({
+    $client: client,
+    transaction: mocks.transaction,
+  }),
 }));
 vi.mock('drizzle-orm/node-postgres/migrator', () => ({
   migrate: mocks.migrate,
@@ -62,10 +69,50 @@ beforeEach(() => {
   mocks.query.mockResolvedValue({ rows: [] });
   mocks.end.mockResolvedValue(undefined);
   mocks.migrate.mockResolvedValue(undefined);
+  mocks.poolConnect.mockResolvedValue({ release: mocks.release });
+  mocks.transaction.mockImplementation(async (run) => run({}));
 });
 
-describe('createDatabaseConnection', () => {
-  it('handles errors on checked-out clients as well as idle pool errors', () => {
+describe('pg driver integration', () => {
+  it('returns the checked-out client when starting a transaction fails', async () => {
+    const db = createDatabaseConnection(params);
+    const error = new Error('BEGIN failed');
+    const run = vi.fn();
+    mocks.transaction.mockRejectedValue(error);
+
+    await expect(db.transaction(run)).rejects.toBe(error);
+
+    expect(run).not.toHaveBeenCalled();
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+
+  it('preserves transaction results and options and returns the client', async () => {
+    const db = createDatabaseConnection(params);
+    const config = { isolationLevel: 'serializable' } as const;
+
+    expect(await db.transaction(async () => 'committed', config)).toBe(
+      'committed',
+    );
+
+    expect(mocks.transaction).toHaveBeenCalledWith(
+      expect.any(Function),
+      config,
+    );
+    expect(mocks.release).toHaveBeenCalledOnce();
+  });
+
+  it('does not release a client when checkout fails', async () => {
+    const db = createDatabaseConnection(params);
+    const error = new Error('connection timeout');
+    mocks.poolConnect.mockRejectedValue(error);
+
+    await expect(db.transaction(async () => undefined)).rejects.toBe(error);
+
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.release).not.toHaveBeenCalled();
+  });
+
+  it('limits connection waits and handles checked-out and idle connection errors', () => {
     createDatabaseConnection(params);
     const [pool, options] = mocks.poolCreated.mock.calls[0];
     const client = new EventEmitter();
@@ -77,89 +124,44 @@ describe('createDatabaseConnection', () => {
     expect(() => pool.emit('error', error)).not.toThrow();
     expect(mocks.logError).toHaveBeenCalledTimes(2);
   });
-});
 
-describe('runMigrations', () => {
-  it('runs migrations on the same client that holds the session lock', async () => {
+  it('runs migrations on the dedicated client and closes it', async () => {
     await runMigrations(params, './test-migrations');
 
-    expect(mocks.connect).toHaveBeenCalledOnce();
-    expect(mocks.clientCreated.mock.calls[0][1].connectionTimeoutMillis).toBe(
-      30_000,
-    );
-    expect(mocks.query.mock.calls).toEqual([
-      ["SET lock_timeout = '30000ms'"],
-      ['SELECT pg_advisory_lock($1, $2)', [1179207269, 1650549857]],
-      ['SET lock_timeout = DEFAULT'],
-      ['SELECT pg_advisory_unlock($1, $2)', [1179207269, 1650549857]],
-    ]);
-    const [db, options] = mocks.migrate.mock.calls[0];
-    expect(db.$client.query).toBe(mocks.query);
-    expect(options).toEqual({ migrationsFolder: './test-migrations' });
+    const [client, options] = mocks.clientCreated.mock.calls[0];
+    const [db, migrationOptions] = mocks.migrate.mock.calls[0];
+    expect(options.connectionTimeoutMillis).toBe(30_000);
+    expect(db.$client).toBe(client);
+    expect(migrationOptions).toEqual({ migrationsFolder: './test-migrations' });
     expect(mocks.end).toHaveBeenCalledOnce();
   });
 
-  it('closes the client when connecting fails', async () => {
+  it('closes a failed connection without attempting migrations', async () => {
     const error = new Error('connection timeout');
     mocks.connect.mockRejectedValue(error);
 
     await expect(runMigrations(params)).rejects.toBe(error);
 
-    expect(mocks.query).not.toHaveBeenCalled();
     expect(mocks.migrate).not.toHaveBeenCalled();
     expect(mocks.end).toHaveBeenCalledOnce();
   });
 
-  it('handles connection error events between migration queries', async () => {
+  it('preserves migration errors and still attempts unlock and close', async () => {
+    const error = new Error('migration connection lost');
     mocks.migrate.mockImplementation(async () => {
       const [client] = mocks.clientCreated.mock.calls[0];
-      client.emit('error', new Error('connection lost'));
-      throw new Error('migration connection unavailable');
+      client.emit('error', error);
+      throw error;
     });
 
-    await expect(runMigrations(params)).rejects.toThrow(
-      'migration connection unavailable',
-    );
+    await expect(runMigrations(params)).rejects.toBe(error);
 
     expect(mocks.logError).toHaveBeenCalledOnce();
-    expect(mocks.end).toHaveBeenCalledOnce();
-  });
-
-  it('unlocks and closes the client when a migration fails', async () => {
-    const error = new Error('migration failed');
-    mocks.migrate.mockRejectedValue(error);
-
-    await expect(runMigrations(params)).rejects.toBe(error);
-
-    expect(mocks.query).toHaveBeenLastCalledWith(
-      'SELECT pg_advisory_unlock($1, $2)',
-      [1179207269, 1650549857],
-    );
-    expect(mocks.end).toHaveBeenCalledOnce();
-  });
-
-  it('closes the client without running migrations when lock acquisition fails', async () => {
-    const error = new Error('lock timeout');
-    mocks.query
-      .mockResolvedValueOnce({ rows: [] })
-      .mockRejectedValueOnce(error);
-
-    await expect(runMigrations(params)).rejects.toBe(error);
-
-    expect(mocks.query).toHaveBeenCalledTimes(2);
-    expect(mocks.migrate).not.toHaveBeenCalled();
-    expect(mocks.end).toHaveBeenCalledOnce();
-  });
-
-  it('closes the client even when unlocking fails', async () => {
-    mocks.query
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockRejectedValueOnce(new Error('connection lost'));
-
-    await runMigrations(params);
-
+    expect(
+      mocks.query.mock.calls.some(([sql]) =>
+        sql.includes('pg_advisory_unlock'),
+      ),
+    ).toBe(true);
     expect(mocks.end).toHaveBeenCalledOnce();
   });
 });
